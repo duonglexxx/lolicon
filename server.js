@@ -64,7 +64,7 @@ app.get('/v1/models', (req, res) => {
 // 📌 POST /v1/chat/completions - Chat completion
 app.post('/v1/chat/completions', async (req, res) => {
   try {
-    const { model, messages, stream, ...rest } = req.body;
+    const { model, messages, stream, raw, ...rest } = req.body;
 
     // Validate model
     if (!model) {
@@ -98,7 +98,7 @@ app.post('/v1/chat/completions', async (req, res) => {
       });
     }
 
-    console.log(`✅ [${new Date().toISOString()}] Using: ${model} | Stream: ${stream ? 'Yes' : 'No'}`);
+    console.log(`✅ [${new Date().toISOString()}] Using: ${model} | Stream: ${stream ? 'Yes' : 'No'} | Raw: ${raw ? 'Yes' : 'No'}`);
 
     // Build request
     const opencodeRequest = {
@@ -128,22 +128,67 @@ app.post('/v1/chat/completions', async (req, res) => {
       res.setHeader('Connection', 'keep-alive');
       res.setHeader('X-Accel-Buffering', 'no');
 
-      response.data.pipe(res);
+      // Nếu raw=true và stream, chỉ lấy content từ stream
+      if (raw) {
+        let fullContent = '';
+        response.data.on('data', (chunk) => {
+          const chunkStr = chunk.toString();
+          const lines = chunkStr.split('\n');
+          for (const line of lines) {
+            if (line.startsWith('data: ')) {
+              const data = line.slice(6);
+              if (data !== '[DONE]') {
+                try {
+                  const parsed = JSON.parse(data);
+                  const content = parsed.choices?.[0]?.delta?.content || '';
+                  fullContent += content;
+                  // Gửi từng phần content
+                  res.write(content);
+                } catch (e) {
+                  // Skip invalid JSON
+                }
+              }
+            }
+          }
+        });
 
-      response.data.on('error', (err) => {
-        console.error('❌ Stream Error:', err.message);
-        if (!res.headersSent) {
-          res.status(500).json({ error: { message: 'Stream processing error' } });
-        } else {
+        response.data.on('end', () => {
           res.end();
-        }
-      });
+        });
 
-      response.data.on('end', () => {
-        res.end();
-      });
-
+        response.data.on('error', (err) => {
+          console.error('❌ Stream Error:', err.message);
+          if (!res.headersSent) {
+            res.status(500).json({ error: { message: 'Stream processing error' } });
+          } else {
+            res.end();
+          }
+        });
+      } else {
+        // Stream bình thường
+        response.data.pipe(res);
+        response.data.on('error', (err) => {
+          console.error('❌ Stream Error:', err.message);
+          if (!res.headersSent) {
+            res.status(500).json({ error: { message: 'Stream processing error' } });
+          } else {
+            res.end();
+          }
+        });
+        response.data.on('end', () => {
+          res.end();
+        });
+      }
       return;
+    }
+
+    // Lấy content từ response
+    const content = response.data.choices?.[0]?.message?.content || '';
+
+    // Nếu raw=true, chỉ trả về content dạng text thuần
+    if (raw) {
+      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      return res.send(content);
     }
 
     // Transform to OpenAI format (non-stream)
@@ -156,7 +201,7 @@ app.post('/v1/chat/completions', async (req, res) => {
         index: choice.index || 0,
         message: {
           role: choice.message?.role || 'assistant',
-          content: choice.message?.content || ''
+          content: content
         },
         finish_reason: choice.finish_reason || 'stop'
       })) || [],
