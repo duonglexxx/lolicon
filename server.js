@@ -1,4 +1,4 @@
-// server.js - OpenCode Proxy cho Janitor AI
+// server.js - OpenCode.ai Proxy (FREE MODELS ONLY from models.json)
 const express = require('express');
 const cors = require('cors');
 const axios = require('axios');
@@ -7,13 +7,14 @@ const app = express();
 const PORT = process.env.PORT || 3000;
 
 app.use(cors());
-app.use(express.json({ limit: '50mb' }));
+app.use(express.json({ limit: '10mb' }));
 
-const OPENCODE_API_BASE = process.env.OPENCODE_API_BASE || 'https://opencode.ai/zen/v1';
-const OPENCODE_API_KEY = process.env.OPENCODE_API_KEY;
+const OPCODE_API_BASE = process.env.OPCODE_API_BASE || 'https://opencode.ai/zen/v1';
+const OPCODE_API_KEY = process.env.OPCODE_API_KEY;
 
-// Model free được phép
-const ALLOWED_MODELS = {
+// 📌 CHỈ CÁC MODEL FREE (BỎ GEMINI)
+const FREE_MODELS = {
+  'big-pickle': 'big-pickle',
   'deepseek-v4-flash-free': 'deepseek-v4-flash-free',
   'muse-spark-1.2-contributor-free': 'muse-spark-1.2-contributor-free',
   'mimo-v2.5-free': 'mimo-v2.5-free',
@@ -26,142 +27,162 @@ const ALLOWED_MODELS = {
 
 // Health check
 app.get('/health', (req, res) => {
-  res.json({ 
-    status: 'ok', 
-    models: Object.keys(ALLOWED_MODELS) 
-  });
+  res.json({ status: 'ok', service: 'OpenCode.ai Proxy - Free Models Only' });
 });
 
-// GET models
+// 📌 ENDPOINT /v1/models - Trả về danh sách model free
 app.get('/v1/models', (req, res) => {
+  const models = Object.keys(FREE_MODELS).map(modelId => ({
+    id: modelId,
+    object: 'model',
+    created: Date.now(),
+    owned_by: 'opencode-free'
+  }));
+  
   res.json({
     object: 'list',
-    data: Object.keys(ALLOWED_MODELS).map(id => ({
-      id,
-      object: 'model',
-      created: Date.now(),
-      owned_by: 'opencode'
-    }))
+    data: models
   });
 });
 
-// MAIN ENDPOINT
+// 📌 ENDPOINT CHAT COMPLETIONS
 app.post('/v1/chat/completions', async (req, res) => {
   try {
-    const { model, messages, stream, max_tokens = 1500, ...rest } = req.body;
+    const { model, messages, stream = false, ...rest } = req.body;
 
-    // Validate
     if (!model) {
       return res.status(400).json({ 
-        error: { message: 'Model is required' } 
+        error: { message: 'Model is required', type: 'invalid_request_error' } 
       });
     }
 
-    if (!OPENCODE_API_KEY) {
+    if (!OPCODE_API_KEY) {
       return res.status(500).json({ 
-        error: { message: 'API key not configured' } 
+        error: { message: 'OPCODE_API_KEY not configured', type: 'server_error' } 
       });
     }
 
-    // Check model
-    const targetModel = ALLOWED_MODELS[model];
+    // 🛑 KIỂM TRA: Model có phải là free không?
+    const targetModel = FREE_MODELS[model];
+    
     if (!targetModel) {
       return res.status(400).json({
-        error: { 
-          message: `Model '${model}' not available. Use: ${Object.keys(ALLOWED_MODELS).join(', ')}` 
+        error: {
+          message: `Model '${model}' is not a free model. Available free models: ${Object.keys(FREE_MODELS).join(', ')}`,
+          type: 'invalid_request_error',
+          code: 400
         }
       });
     }
 
-    console.log(`📨 [${new Date().toISOString()}] Model: ${model} | Messages: ${messages?.length || 0}`);
+    console.log(`✅ Using free model: ${model} → ${targetModel} (stream: ${stream})`);
 
-    // Gửi request đến OpenCode
-    const response = await axios({
-      method: 'POST',
-      url: `${OPENCODE_API_BASE}/chat/completions`,
-      data: {
-        model: targetModel,
-        messages,
-        stream: stream || false,
-        max_tokens: Math.max(max_tokens, 500),
-        temperature: rest.temperature || 0.9,
-        top_p: rest.top_p || 0.9,
-        ...rest
-      },
-      headers: {
-        'Authorization': `Bearer ${OPENCODE_API_KEY}`,
-        'Content-Type': 'application/json'
-      },
-      timeout: 120000,
-      responseType: stream ? 'stream' : 'json'
-    });
+    // Xây dựng request payload
+    const opcodeRequest = {
+      model: targetModel,
+      messages: messages,
+      stream: stream,
+      ...rest
+    };
 
-    // Xử lý stream
+    // Gửi sang OpenCode.ai
+    const response = await axios.post(
+      `${OPCODE_API_BASE}/chat/completions`,
+      opcodeRequest,
+      {
+        headers: {
+          'Authorization': `Bearer ${OPCODE_API_KEY}`,
+          'Content-Type': 'application/json'
+        },
+        timeout: 180000,
+        responseType: stream ? 'stream' : 'json'
+      }
+    );
+
+    // Xử lý streaming
     if (stream) {
       res.setHeader('Content-Type', 'text/event-stream');
       res.setHeader('Cache-Control', 'no-cache');
       res.setHeader('Connection', 'keep-alive');
       
       response.data.pipe(res);
-      response.data.on('error', () => res.end());
+      
+      response.data.on('error', (err) => {
+        console.error('❌ Stream error:', err.message);
+        if (!res.headersSent) {
+          res.status(500).json({ error: { message: 'Stream processing error' } });
+        } else {
+          res.end();
+        }
+      });
       return;
     }
 
-    // Lấy content
-    const content = response.data?.choices?.[0]?.message?.content || '';
-    const finishReason = response.data?.choices?.[0]?.finish_reason || 'stop';
-
-    // Nếu content rỗng do max_tokens
-    if (!content && finishReason === 'length') {
-      return res.status(400).json({
-        error: {
-          message: 'Response cut off. Increase max_tokens or shorten prompt.',
-          finish_reason: 'length',
-          max_tokens: Math.max(max_tokens, 500)
-        }
-      });
-    }
-
-    // Trả về OpenAI format
-    res.json({
+    // Transform response về OpenAI format
+    const openaiResponse = {
       id: `chatcmpl-${Date.now()}`,
       object: 'chat.completion',
       created: Math.floor(Date.now() / 1000),
       model: model,
-      choices: [{
-        index: 0,
+      choices: response.data.choices.map(choice => ({
+        index: choice.index || 0,
         message: {
-          role: 'assistant',
-          content: content || 'No response from OpenCode.ai'
+          role: choice.message?.role || 'assistant',
+          content: choice.message?.content || ''
         },
-        finish_reason: finishReason
-      }],
-      usage: response.data?.usage || {
-        prompt_tokens: 0,
-        completion_tokens: 0,
-        total_tokens: 0
-      }
-    });
+        finish_reason: choice.finish_reason || 'stop'
+      })),
+      usage: response.data.usage || { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 }
+    };
+
+    res.json(openaiResponse);
 
   } catch (error) {
-    console.error('❌ Error:', error.message);
+    console.error('❌ Proxy Error:', error.message);
     
-    // Trả về lỗi đơn giản cho Janitor AI
-    res.status(error.response?.status || 500).json({
+    let errorData = { message: 'Internal server error', type: 'proxy_error' };
+    let status = error.response?.status || 500;
+
+    if (error.response) {
+      try {
+        if (error.response.data && typeof error.response.data.on === 'function') {
+          let errorString = '';
+          for await (const chunk of error.response.data) {
+            errorString += chunk;
+          }
+          const parsed = JSON.parse(errorString);
+          errorData = parsed.error || parsed;
+        } else if (error.response.data) {
+          errorData = error.response.data.error || error.response.data;
+        }
+      } catch (e) {
+        errorData = { message: error.message };
+      }
+    }
+
+    res.status(status).json({
       error: {
-        message: error.response?.data?.error?.message || error.message || 'Internal server error',
-        type: 'proxy_error'
+        message: errorData.message || error.message,
+        type: errorData.type || 'proxy_error',
+        code: status
       }
     });
   }
 });
 
-// Start server
-if (require.main === module) {
-  app.listen(PORT, () => {
-    console.log(`🚀 Proxy running on port ${PORT}`);
-    console.log(`📋 Models:`, Object.keys(ALLOWED_MODELS));
+// 📌 CATCH-ALL
+app.all('*', (req, res) => {
+  res.status(404).json({
+    error: {
+      message: `Endpoint ${req.path} not found.`,
+      type: 'invalid_request_error',
+      code: 404
+    }
   });
-}
+});
 
-module.exports = app;
+app.listen(PORT, () => {
+  console.log(`🚀 OpenCode.ai Free Proxy running on port ${PORT}`);
+  console.log(`✅ Free models: ${Object.keys(FREE_MODELS).join(', ')}`);
+  console.log(`📝 Health check: http://localhost:${PORT}/health`);
+});
