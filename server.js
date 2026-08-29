@@ -1,4 +1,4 @@
-// server.js - OpenAI to OpenCode.ai API Proxy (Free Models Only)
+// server.js - OpenAI to OpenCode.ai API Proxy (Free Models Only) với Debug Logging
 // Deployable on Vercel as a Serverless Function
 
 const express = require('express');
@@ -36,6 +36,36 @@ FREE_MODELS.forEach(model => {
 
 console.log('✅ Allowed free models:', Object.keys(ALLOWED_MODELS));
 
+// 📌 Logging middleware - Log tất cả requests
+app.use((req, res, next) => {
+  const timestamp = new Date().toISOString();
+  console.log(`\n📥 [${timestamp}] ${req.method} ${req.url}`);
+  console.log(`📋 Headers:`, JSON.stringify(req.headers, null, 2));
+  
+  // Log body nếu có
+  if (req.body && Object.keys(req.body).length > 0) {
+    console.log(`📦 Body:`, JSON.stringify(req.body, null, 2));
+  }
+  
+  // Capture response
+  const originalSend = res.send;
+  const originalJson = res.json;
+  
+  res.send = function(data) {
+    console.log(`📤 [${timestamp}] Response Status: ${res.statusCode}`);
+    console.log(`📤 Response Body:`, typeof data === 'string' ? data : JSON.stringify(data, null, 2));
+    return originalSend.call(this, data);
+  };
+  
+  res.json = function(data) {
+    console.log(`📤 [${timestamp}] Response Status: ${res.statusCode}`);
+    console.log(`📤 Response JSON:`, JSON.stringify(data, null, 2));
+    return originalJson.call(this, data);
+  };
+  
+  next();
+});
+
 // 📌 Health check
 app.get('/health', (req, res) => {
   res.json({
@@ -63,11 +93,28 @@ app.get('/v1/models', (req, res) => {
 
 // 📌 POST /v1/chat/completions - Chat completion
 app.post('/v1/chat/completions', async (req, res) => {
+  const requestId = `req_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+  
   try {
+    console.log(`\n🔍 [${requestId}] === START REQUEST ===`);
+    console.log(`🔍 [${requestId}] OPENCODE_API_BASE: ${OPENCODE_API_BASE}`);
+    console.log(`🔍 [${requestId}] OPENCODE_API_KEY exists: ${!!OPENCODE_API_KEY}`);
+    
     const { model, messages, stream, raw, ...rest } = req.body;
+
+    console.log(`🔍 [${requestId}] Model: ${model}`);
+    console.log(`🔍 [${requestId}] Stream: ${stream}`);
+    console.log(`🔍 [${requestId}] Raw: ${raw}`);
+    console.log(`🔍 [${requestId}] Messages count: ${messages?.length || 0}`);
+    
+    if (messages && messages.length > 0) {
+      console.log(`🔍 [${requestId}] First message:`, JSON.stringify(messages[0], null, 2));
+      console.log(`🔍 [${requestId}] Last message:`, JSON.stringify(messages[messages.length - 1], null, 2));
+    }
 
     // Validate model
     if (!model) {
+      console.log(`❌ [${requestId}] Error: Model is required`);
       return res.status(400).json({
         error: {
           message: 'Model is required',
@@ -78,6 +125,7 @@ app.post('/v1/chat/completions', async (req, res) => {
 
     // Check API key
     if (!OPENCODE_API_KEY) {
+      console.log(`❌ [${requestId}] Error: OPENCODE_API_KEY not configured`);
       return res.status(500).json({
         error: {
           message: 'OPENCODE_API_KEY not configured',
@@ -89,6 +137,8 @@ app.post('/v1/chat/completions', async (req, res) => {
     // 🛑 Kiểm tra model có trong danh sách free không
     const targetModel = ALLOWED_MODELS[model];
     if (!targetModel) {
+      console.log(`❌ [${requestId}] Error: Model '${model}' not in free list`);
+      console.log(`📋 [${requestId}] Available models:`, Object.keys(ALLOWED_MODELS));
       return res.status(400).json({
         error: {
           message: `Model '${model}' is not free. Available free models: ${Object.keys(ALLOWED_MODELS).join(', ')}`,
@@ -98,7 +148,7 @@ app.post('/v1/chat/completions', async (req, res) => {
       });
     }
 
-    console.log(`✅ [${new Date().toISOString()}] Using: ${model} | Stream: ${stream ? 'Yes' : 'No'} | Raw: ${raw ? 'Yes' : 'No'}`);
+    console.log(`✅ [${requestId}] Target Model: ${targetModel}`);
 
     // Build request
     const opencodeRequest = {
@@ -108,31 +158,50 @@ app.post('/v1/chat/completions', async (req, res) => {
       ...rest
     };
 
+    console.log(`🔍 [${requestId}] Request to OpenCode.ai:`, JSON.stringify(opencodeRequest, null, 2));
+
     // Send to OpenCode.ai
+    console.log(`🚀 [${requestId}] Sending request to ${OPENCODE_API_BASE}/chat/completions`);
+    const startTime = Date.now();
+    
     const response = await axios({
       method: 'POST',
       url: `${OPENCODE_API_BASE}/chat/completions`,
       data: opencodeRequest,
       headers: {
         'Authorization': `Bearer ${OPENCODE_API_KEY}`,
-        'Content-Type': 'application/json'
+        'Content-Type': 'application/json',
+        'Accept': stream ? 'text/event-stream' : 'application/json'
       },
       timeout: 180000,
-      responseType: stream ? 'stream' : 'json'
+      responseType: stream ? 'stream' : 'json',
+      validateStatus: (status) => status < 500 // Chấp nhận cả lỗi 4xx để log
     });
+
+    const endTime = Date.now();
+    console.log(`⏱️ [${requestId}] Response time: ${endTime - startTime}ms`);
+    console.log(`📊 [${requestId}] Response status: ${response.status}`);
+    console.log(`📊 [${requestId}] Response headers:`, JSON.stringify(response.headers, null, 2));
 
     // Handle streaming
     if (stream) {
+      console.log(`🌊 [${requestId}] Processing stream response`);
+      
       res.setHeader('Content-Type', 'text/event-stream');
       res.setHeader('Cache-Control', 'no-cache');
       res.setHeader('Connection', 'keep-alive');
       res.setHeader('X-Accel-Buffering', 'no');
 
-      // Nếu raw=true và stream, chỉ lấy content từ stream
-      if (raw) {
-        let fullContent = '';
-        response.data.on('data', (chunk) => {
-          const chunkStr = chunk.toString();
+      let chunkCount = 0;
+      let fullContent = '';
+
+      response.data.on('data', (chunk) => {
+        chunkCount++;
+        const chunkStr = chunk.toString();
+        console.log(`📦 [${requestId}] Stream chunk ${chunkCount}:`, chunkStr.substring(0, 200) + (chunkStr.length > 200 ? '...' : ''));
+        
+        if (raw) {
+          // Parse và lấy content
           const lines = chunkStr.split('\n');
           for (const line of lines) {
             if (line.startsWith('data: ')) {
@@ -141,52 +210,72 @@ app.post('/v1/chat/completions', async (req, res) => {
                 try {
                   const parsed = JSON.parse(data);
                   const content = parsed.choices?.[0]?.delta?.content || '';
-                  fullContent += content;
-                  // Gửi từng phần content
-                  res.write(content);
+                  if (content) {
+                    fullContent += content;
+                    res.write(content);
+                  }
                 } catch (e) {
-                  // Skip invalid JSON
+                  console.log(`⚠️ [${requestId}] Failed to parse chunk:`, e.message);
                 }
               }
             }
           }
-        });
+        } else {
+          res.write(chunk);
+        }
+      });
 
-        response.data.on('end', () => {
-          res.end();
-        });
+      response.data.on('end', () => {
+        console.log(`✅ [${requestId}] Stream ended. Total chunks: ${chunkCount}`);
+        if (raw) {
+          console.log(`📝 [${requestId}] Full content length: ${fullContent.length} characters`);
+          console.log(`📝 [${requestId}] Full content preview:`, fullContent.substring(0, 500) + (fullContent.length > 500 ? '...' : ''));
+        }
+        res.end();
+      });
 
-        response.data.on('error', (err) => {
-          console.error('❌ Stream Error:', err.message);
-          if (!res.headersSent) {
-            res.status(500).json({ error: { message: 'Stream processing error' } });
-          } else {
-            res.end();
-          }
-        });
-      } else {
-        // Stream bình thường
-        response.data.pipe(res);
-        response.data.on('error', (err) => {
-          console.error('❌ Stream Error:', err.message);
-          if (!res.headersSent) {
-            res.status(500).json({ error: { message: 'Stream processing error' } });
-          } else {
-            res.end();
-          }
-        });
-        response.data.on('end', () => {
+      response.data.on('error', (err) => {
+        console.error(`❌ [${requestId}] Stream Error:`, err.message);
+        console.error(`❌ [${requestId}] Stream Error Stack:`, err.stack);
+        if (!res.headersSent) {
+          res.status(500).json({ 
+            error: { 
+              message: `Stream processing error: ${err.message}`,
+              type: 'stream_error'
+            } 
+          });
+        } else {
           res.end();
-        });
-      }
+        }
+      });
+
       return;
     }
 
+    // Handle non-stream response
+    console.log(`📦 [${requestId}] Response data:`, JSON.stringify(response.data, null, 2));
+
+    // Check if response has choices
+    if (!response.data || !response.data.choices || response.data.choices.length === 0) {
+      console.log(`❌ [${requestId}] No choices in response`);
+      console.log(`📦 [${requestId}] Full response:`, JSON.stringify(response.data, null, 2));
+      return res.status(500).json({
+        error: {
+          message: 'No response choices from OpenCode.ai',
+          type: 'api_error',
+          details: response.data
+        }
+      });
+    }
+
     // Lấy content từ response
-    const content = response.data.choices?.[0]?.message?.content || '';
+    const content = response.data.choices[0]?.message?.content || '';
+    console.log(`📝 [${requestId}] Content length: ${content.length} characters`);
+    console.log(`📝 [${requestId}] Content preview:`, content.substring(0, 500) + (content.length > 500 ? '...' : ''));
 
     // Nếu raw=true, chỉ trả về content dạng text thuần
     if (raw) {
+      console.log(`✅ [${requestId}] Returning raw content`);
       res.setHeader('Content-Type', 'text/plain; charset=utf-8');
       return res.send(content);
     }
@@ -197,14 +286,14 @@ app.post('/v1/chat/completions', async (req, res) => {
       object: 'chat.completion',
       created: Math.floor(Date.now() / 1000),
       model: model,
-      choices: response.data.choices?.map(choice => ({
+      choices: response.data.choices.map(choice => ({
         index: choice.index || 0,
         message: {
           role: choice.message?.role || 'assistant',
           content: content
         },
         finish_reason: choice.finish_reason || 'stop'
-      })) || [],
+      })),
       usage: response.data.usage || {
         prompt_tokens: 0,
         completion_tokens: 0,
@@ -212,39 +301,65 @@ app.post('/v1/chat/completions', async (req, res) => {
       }
     };
 
+    console.log(`✅ [${requestId}] Returning OpenAI format response`);
     res.json(openaiResponse);
 
   } catch (error) {
-    console.error('❌ Proxy Error:', error.message);
-
-    let errorData = { message: 'Internal server error', type: 'proxy_error' };
-    let status = error.response?.status || 500;
-
+    console.error(`❌ [${requestId}] === ERROR ===`);
+    console.error(`❌ [${requestId}] Error message:`, error.message);
+    console.error(`❌ [${requestId}] Error stack:`, error.stack);
+    
     if (error.response) {
-      try {
-        if (error.response.data && typeof error.response.data.on === 'function') {
-          // Handle stream error
+      console.error(`❌ [${requestId}] Response status:`, error.response.status);
+      console.error(`❌ [${requestId}] Response headers:`, JSON.stringify(error.response.headers, null, 2));
+      
+      if (error.response.data) {
+        if (typeof error.response.data === 'string') {
+          console.error(`❌ [${requestId}] Response data (string):`, error.response.data);
+        } else if (typeof error.response.data.on === 'function') {
+          // Stream error
+          console.error(`❌ [${requestId}] Response is a stream`);
           let errorString = '';
-          for await (const chunk of error.response.data) {
-            errorString += chunk;
+          try {
+            for await (const chunk of error.response.data) {
+              errorString += chunk;
+            }
+            console.error(`❌ [${requestId}] Stream error data:`, errorString);
+          } catch (e) {
+            console.error(`❌ [${requestId}] Failed to read stream error:`, e.message);
           }
-          const parsed = JSON.parse(errorString);
-          errorData = parsed.error || parsed;
-        } else if (error.response.data) {
-          errorData = error.response.data.error || error.response.data;
+        } else {
+          console.error(`❌ [${requestId}] Response data:`, JSON.stringify(error.response.data, null, 2));
         }
-      } catch (e) {
-        errorData = { message: error.message };
       }
     }
 
+    if (error.request) {
+      console.error(`❌ [${requestId}] No response received from OpenCode.ai`);
+      console.error(`❌ [${requestId}] Request config:`, JSON.stringify({
+        url: error.request?.path || error.request?.url,
+        method: error.request?.method,
+        headers: error.request?.headers
+      }, null, 2));
+    }
+
+    let errorData = { 
+      message: error.message || 'Internal server error', 
+      type: 'proxy_error',
+      details: error.response?.data || null
+    };
+    let status = error.response?.status || 500;
+
     res.status(status).json({
       error: {
-        message: errorData.message || error.message,
-        type: errorData.type || 'proxy_error',
-        code: status
+        message: errorData.message,
+        type: errorData.type,
+        code: status,
+        details: errorData.details
       }
     });
+    
+    console.log(`🔚 [${requestId}] === REQUEST ENDED WITH ERROR ===`);
   }
 });
 
@@ -264,6 +379,7 @@ app.get('/', (req, res) => {
 
 // 📌 Catch-all
 app.all('*', (req, res) => {
+  console.log(`❌ [404] ${req.method} ${req.url} - Endpoint not found`);
   res.status(404).json({
     error: {
       message: `Endpoint ${req.path} not found`,
